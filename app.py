@@ -5,15 +5,16 @@ import datetime as dt
 import json
 import os
 import queue
-import subprocess
 import threading
 import time
 import urllib.parse
+import webbrowser
 from pathlib import Path
 
 import customtkinter as ctk
-from openpyxl import Workbook
 from playwright.sync_api import sync_playwright
+
+from feishu_client import client_from_env
 
 # 打包成 exe 后，Playwright 默认会在解压目录下找浏览器；
 # 这里显式指向全局浏览器目录（playwright install 的默认位置）。
@@ -30,6 +31,22 @@ DEFAULT_GOODS = "绿手指丰收卡会员"
 DEFAULT_MONTHS = "12"
 DEFAULT_DAYS = "365"
 
+# ===== 飞书输出配置 =====
+FEISHU_TARGET_TOKEN = "AB7SsNyAahT7iTtlRIQczNF3nfd"   # 目标电子表格 token
+FEISHU_TARGET_SHEET = "245263"                          # 「到期丰收卡会员提醒」sheet id
+FEISHU_SOURCE_TOKEN = "FeYewrVp6iKqXZkTvbdcLbQKnnh"     # 源电子表格 token
+FEISHU_SOURCE_SHEET = "655411"                          # 「订单拉新总表（25年11月起）」sheet id
+FEISHU_TARGET_URL = "https://le8409eion.feishu.cn/sheets/AB7SsNyAahT7iTtlRIQczNF3nfd"
+# 源表：第 2 行是表头，数据从第 3 行开始；首选联系方式=第8列、对应客服=第19列
+SOURCE_PHONE_COL = 8
+SOURCE_KEFU_COL = 19
+SOURCE_DATA_START_ROW = 3
+# 目标表输出表头
+FEISHU_HEADERS = ["姓名", "手机号", "买家手机", "对应客服", "订单号",
+                  "下单时间", "到期时间", "提醒日期", "商品", "状态"]
+STATUS_PENDING = "待提醒"
+STATUS_OPTIONS = ["待提醒", "已提醒", "已续费", "未续费"]   # 状态下拉选项
+
 
 def _app_data_dir() -> Path:
     base = os.environ.get("LOCALAPPDATA") or str(Path.home())
@@ -37,7 +54,6 @@ def _app_data_dir() -> Path:
 
 
 USER_DATA_DIR = _app_data_dir() / "youzan_profile"   # 登录态持久化
-OUTPUT_DIR = Path.home() / "Desktop"                 # 结果输出到桌面
 
 
 def add_months(d: dt.datetime, months: int) -> dt.datetime:
@@ -95,7 +111,7 @@ def flatten(o: dict) -> dict:
         except Exception:
             pass
         num = it.get("num")
-        items.append(f"{g.get('title', '')} x{num / 1000 if num else 0}")
+        items.append(f"{g.get('title', '')} x{num / 1000 if num else 0:g}")
     return {
         "no": mi.get("order_no"),
         "create_time": mi.get("create_time"),
@@ -107,6 +123,81 @@ def flatten(o: dict) -> dict:
         "buyer_phone": by.get("buyer_phone"),
         "items": "|".join(items),
     }
+
+
+def publish_to_feishu(rows, progress):
+    """把名单写入飞书：匹配对应客服、加状态、按订单号去重后追加。返回 (新增条数, 跳过条数)。"""
+    client = client_from_env()
+
+    # 1. 读源表「首选联系方式 -> 对应客服」映射
+    progress("正在读取客服映射表……")
+    src_sheet = client.get_sheet_by_id(FEISHU_SOURCE_TOKEN, FEISHU_SOURCE_SHEET)
+    src_rows = int(src_sheet.get("row_count") or 0)
+    phones = client.read_column(FEISHU_SOURCE_TOKEN, FEISHU_SOURCE_SHEET,
+                                SOURCE_PHONE_COL, src_rows, start_row=SOURCE_DATA_START_ROW)
+    kefus = client.read_column(FEISHU_SOURCE_TOKEN, FEISHU_SOURCE_SHEET,
+                               SOURCE_KEFU_COL, src_rows, start_row=SOURCE_DATA_START_ROW)
+    mapping = {}
+    for p, k in zip(phones, kefus):
+        p = str(p).strip() if p not in (None, "") else ""
+        k = str(k).strip() if k not in (None, "") else ""
+        if p:
+            mapping[p] = k
+    progress(f"客服映射读取完成，共 {len(mapping)} 条")
+
+    # 2. 组装输出行（加对应客服 + 状态）
+    out_rows = []
+    for r in rows:
+        phone = str(r.get("买家手机") or r.get("手机号") or "").strip()
+        kefu = mapping.get(phone, "")
+        out_rows.append([
+            r.get("姓名") or "",
+            r.get("手机号") or "",
+            r.get("买家手机") or "",
+            kefu,
+            r.get("订单号") or "",
+            r.get("下单时间") or "",
+            r.get("到期时间") or "",
+            r.get("提醒日期") or "",
+            r.get("商品") or "",
+            STATUS_PENDING,
+        ])
+
+    # 3. 读目标表现有「订单号」，按订单号去重
+    dst_sheet = client.get_sheet_by_id(FEISHU_TARGET_TOKEN, FEISHU_TARGET_SHEET)
+    dst_headers = client.read_headers(FEISHU_TARGET_TOKEN, FEISHU_TARGET_SHEET,
+                                      int(dst_sheet.get("column_count") or 20))
+    has_header = any(h for h in dst_headers)
+    existing = set()
+    if has_header:
+        try:
+            order_idx = dst_headers.index("订单号") + 1
+        except ValueError:
+            order_idx = 5
+        dst_rows = int(dst_sheet.get("row_count") or 0)
+        col_vals = client.read_column(FEISHU_TARGET_TOKEN, FEISHU_TARGET_SHEET,
+                                      order_idx, dst_rows, start_row=2)
+        existing = {str(x).strip() for x in col_vals if x not in (None, "")}
+
+    new_rows = [r for r in out_rows if (r[4] or "").strip() not in existing]
+
+    # 4. 写表头（若空）+ 追加新行
+    if not has_header:
+        client.append_values(FEISHU_TARGET_TOKEN, FEISHU_TARGET_SHEET, [FEISHU_HEADERS])
+        progress("已写入表头")
+    if new_rows:
+        client.append_values(FEISHU_TARGET_TOKEN, FEISHU_TARGET_SHEET, new_rows)
+
+    # 5. 设置「状态」列下拉列表（J 列，覆盖到当前 grid 行数）
+    try:
+        cur = client.get_sheet_by_id(FEISHU_TARGET_TOKEN, FEISHU_TARGET_SHEET)
+        grid_rows = max(int(cur.get("row_count") or 0), 200)
+        client.set_dropdown(FEISHU_TARGET_TOKEN, FEISHU_TARGET_SHEET,
+                            f"J2:J{grid_rows}", STATUS_OPTIONS)
+    except Exception as e:  # noqa: BLE001
+        progress(f"设置状态下拉列表失败（可忽略）：{e}")
+
+    return len(new_rows), len(rows) - len(new_rows)
 
 
 def run_reminder(progress, goods_title: str, valid_months: int, days_back: int):
@@ -209,20 +300,10 @@ def run_reminder(progress, goods_title: str, valid_months: int, days_back: int):
         })
     rows.sort(key=lambda r: r["下单时间"])
 
-    headers = ["姓名", "手机号", "订单号", "下单时间", "到期时间", "提醒日期", "商品", "买家昵称", "买家手机"]
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "续费提醒名单"
-    ws.append(headers)
-    for r in rows:
-        ws.append([r[h] for h in headers])
-    for i, w in enumerate([12, 14, 26, 20, 12, 12, 26, 14, 14], 1):
-        ws.column_dimensions[chr(64 + i)].width = w
-
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    out = OUTPUT_DIR / f"丰收卡续费提醒_{today.strftime('%Y%m%d')}.xlsx"
-    wb.save(str(out))
-    return rows, str(out)
+    # ===== 写入飞书 =====
+    written, skipped = publish_to_feishu(rows, progress)
+    progress(f"已写入飞书 {written} 条（跳过已有 {skipped} 条）")
+    return rows, {"written": written, "skipped": skipped, "url": FEISHU_TARGET_URL}
 
 
 class App(ctk.CTk):
@@ -288,8 +369,8 @@ class App(ctk.CTk):
         self.result_label.pack(anchor="w", padx=12, pady=(10, 2))
         self.path_label = ctk.CTkLabel(result, text="", font=("Microsoft YaHei", 11), text_color="#555555", wraplength=600)
         self.path_label.pack(anchor="w", padx=12, pady=(0, 2))
-        self.open_btn = ctk.CTkButton(result, text="打开文件所在位置", width=160, state="disabled",
-                                      font=("Microsoft YaHei", 12), command=self.open_folder)
+        self.open_btn = ctk.CTkButton(result, text="打开飞书表格", width=160, state="disabled",
+                                      font=("Microsoft YaHei", 12), command=self.open_flybook)
         self.open_btn.pack(anchor="w", padx=12, pady=(4, 10))
 
         self._log("就绪。首次使用需在弹出的浏览器中扫码登录一次。")
@@ -316,8 +397,8 @@ class App(ctk.CTk):
 
     def _worker(self, goods, months, days):
         try:
-            rows, out = run_reminder(self._post, goods, months, days)
-            self.q.put(("done", rows, out))
+            rows, info = run_reminder(self._post, goods, months, days)
+            self.q.put(("done", rows, info))
         except Exception as e:  # noqa: BLE001
             self.q.put(("error", str(e)))
 
@@ -345,21 +426,22 @@ class App(ctk.CTk):
         self.logbox.see("end")
         self.logbox.configure(state="disabled")
 
-    def _done(self, rows, out):
+    def _done(self, rows, info):
         self.btn.configure(state="normal", text="生成续费提醒名单")
         n = len(rows)
+        written = (info or {}).get("written", 0)
+        skipped = (info or {}).get("skipped", 0)
         self.result_label.configure(text=f"当天需提醒客户数：{n} 人")
-        self.path_label.configure(text=out or "")
-        self.open_btn.configure(state="normal" if out else "disabled")
+        self.path_label.configure(text=f"已写入飞书 {written} 条（跳过已有 {skipped} 条）")
+        self.open_btn.configure(state="normal" if info else "disabled")
         if n == 0:
-            self._log("当天没有需要续费提醒的客户，已生成空名单文件。")
+            self._log("当天没有需要续费提醒的客户。")
         else:
-            self._log(f"完成：当天需提醒 {n} 位客户。")
+            self._log(f"完成：已写入飞书 {written} 条，跳过 {skipped} 条。")
 
-    def open_folder(self):
-        out = self.path_label.cget("text")
-        if out and os.path.exists(out):
-            subprocess.Popen(f'explorer /select,"{out}"')
+    def open_flybook(self):
+        if FEISHU_TARGET_URL:
+            webbrowser.open(FEISHU_TARGET_URL)
 
 
 if __name__ == "__main__":
