@@ -30,6 +30,7 @@ API_HOST = "https://gateway.youzan.com"
 DEFAULT_GOODS = "绿手指丰收卡会员"
 DEFAULT_MONTHS = "12"
 DEFAULT_DAYS = "365"
+REMIND_DAYS = 7   # 提醒窗口：到期时间在未来 N 天内（含今天）
 
 # ===== 飞书输出配置 =====
 FEISHU_TARGET_TOKEN = "AB7SsNyAahT7iTtlRIQczNF3nfd"   # 目标电子表格 token
@@ -283,9 +284,10 @@ def run_reminder(progress, goods_title: str, valid_months: int, days_back: int):
     rows = []
     for _key, (create_dt, f) in latest.items():
         expiry = add_months(create_dt, valid_months)
-        remind = expiry - dt.timedelta(days=1)
-        if remind.date() != today:
+        days_left = (expiry.date() - today).days
+        if days_left < 0 or days_left >= REMIND_DAYS:
             continue
+        remind = expiry - dt.timedelta(days=1)
         name, phone = contact_of(f)
         rows.append({
             "姓名": name or "",
